@@ -945,7 +945,7 @@ function classifierDiscipline(discipline, categorieParticularite) {
 // Le score est un indice de classement (0-100), PAS une probabilité de gagner.
 // Les historiques utilisés sont strictement antérieurs à la date de la course.
 // ============================================================================
-const MOTEUR_VERSION = "2.2.0";
+const MOTEUR_VERSION = "2.3.0";
 const POIDS_MOTEUR = {
   PLAT: { forme: 30, historique: 20, driver: 10, entraineur: 10, poids: 10, marche: 10, regularite: 5, corde: 5 },
   TROT: { forme: 25, historique: 15, driver: 15, entraineur: 5, chrono: 25, marche: 10, regularite: 5 },
@@ -959,8 +959,13 @@ async function assurerTablePoidsAppris(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS moteur_poids_appris (
     famille TEXT PRIMARY KEY, poids_json TEXT NOT NULL, nb_courses INTEGER NOT NULL,
     score_validation REAL NOT NULL, score_reference REAL NOT NULL,
-    date_debut TEXT, date_fin TEXT, updated_at INTEGER NOT NULL
+    date_debut TEXT, date_fin TEXT, updated_at INTEGER NOT NULL,
+    methode_version TEXT NOT NULL DEFAULT '2.2.0'
   )`).run();
+  const cols = await env.DB.prepare(`PRAGMA table_info(moteur_poids_appris)`).all();
+  if (!(cols.results || []).some((c) => c.name === "methode_version")) {
+    await env.DB.prepare(`ALTER TABLE moteur_poids_appris ADD COLUMN methode_version TEXT NOT NULL DEFAULT '2.2.0'`).run();
+  }
   tablePoidsApprisPrete = true;
 }
 
@@ -1022,10 +1027,19 @@ function scoreForme(historique) {
   return { score: total ? somme / total : 45, regularite: (top4 / historique.length) * 100 };
 }
 function classerValeurs(participants, getter, basMeilleur = false) {
-  const vals = participants.map((p) => ({ numero: p.numPmu, valeur: Number(getter(p)) })).filter((x) => Number.isFinite(x.valeur) && x.valeur > 0);
+  const vals = participants.map((p) => ({ numero: p.numPmu, valeur: Number(getter(p)) }))
+    .filter((x) => Number.isFinite(x.valeur) && x.valeur > 0);
   vals.sort((a, b) => basMeilleur ? a.valeur - b.valeur : b.valeur - a.valeur);
   const out = new Map();
-  vals.forEach((x, i) => out.set(x.numero, vals.length <= 1 ? 65 : 100 - (i / (vals.length - 1)) * 65));
+  // Les ex-aequo reçoivent le même score (rang moyen), indépendamment de l'ordre PMU.
+  for (let i = 0; i < vals.length;) {
+    let j = i + 1;
+    while (j < vals.length && vals[j].valeur === vals[i].valeur) j++;
+    const rangMoyen = (i + (j - 1)) / 2;
+    const score = vals.length <= 1 ? 65 : 100 - (rangMoyen / (vals.length - 1)) * 65;
+    for (let k = i; k < j; k++) out.set(vals[k].numero, score);
+    i = j;
+  }
   return out;
 }
 function scoreHistoriqueArchive(row) {
@@ -1208,6 +1222,8 @@ async function assurerTableBacktestMoteur(env) {
       tierce INTEGER NOT NULL, quarte INTEGER NOT NULL, premier_top4 INTEGER NOT NULL,
       marche_corrects INTEGER DEFAULT 0, marche_tierce INTEGER DEFAULT 0,
       marche_quarte INTEGER DEFAULT 0, marche_premier_top4 INTEGER DEFAULT 0,
+      premier_gagne INTEGER DEFAULT 0, marche_premier_gagne INTEGER DEFAULT 0,
+      statut TEXT NOT NULL DEFAULT 'termine', tentatives INTEGER NOT NULL DEFAULT 0, erreur_texte TEXT,
       echantillon_historique INTEGER DEFAULT 0, created_at INTEGER NOT NULL,
       classement_composants_json TEXT,
       PRIMARY KEY(date,reunion,course,version)
@@ -1216,18 +1232,43 @@ async function assurerTableBacktestMoteur(env) {
   ]);
   // Migration additive compatible avec les bases déjà créées en V2/V2.1.
   const colonnes = await env.DB.prepare(`PRAGMA table_info(backtest_moteur)`).all();
-  if (!(colonnes.results || []).some((c) => c.name === "classement_composants_json")) {
+  const nomsColonnes = new Set((colonnes.results || []).map((c) => c.name));
+  if (!nomsColonnes.has("classement_composants_json")) {
     await env.DB.prepare(`ALTER TABLE backtest_moteur ADD COLUMN classement_composants_json TEXT`).run();
   }
+  if (!nomsColonnes.has("premier_gagne")) {
+    await env.DB.prepare(`ALTER TABLE backtest_moteur ADD COLUMN premier_gagne INTEGER NOT NULL DEFAULT 0`).run();
+  }
+  if (!nomsColonnes.has("marche_premier_gagne")) {
+    await env.DB.prepare(`ALTER TABLE backtest_moteur ADD COLUMN marche_premier_gagne INTEGER NOT NULL DEFAULT 0`).run();
+  }
+  if (!nomsColonnes.has("statut")) await env.DB.prepare(`ALTER TABLE backtest_moteur ADD COLUMN statut TEXT NOT NULL DEFAULT 'termine'`).run();
+  if (!nomsColonnes.has("tentatives")) await env.DB.prepare(`ALTER TABLE backtest_moteur ADD COLUMN tentatives INTEGER NOT NULL DEFAULT 0`).run();
+  if (!nomsColonnes.has("erreur_texte")) await env.DB.prepare(`ALTER TABLE backtest_moteur ADD COLUMN erreur_texte TEXT`).run();
   tableBacktestMoteurPrete = true;
 }
 
-function reconstruirePerfsArchive(historiqueJson) {
+function dateHistoriqueISO(valeur) {
+  if (valeur == null || valeur === "") return null;
+  const brut = String(valeur);
+  if (/^\d{4}-\d{2}-\d{2}/.test(brut)) return brut.slice(0, 10);
+  if (/^\d{8}$/.test(brut)) return `${brut.slice(0,4)}-${brut.slice(4,6)}-${brut.slice(6,8)}`;
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(brut)) return `${brut.slice(6,10)}-${brut.slice(3,5)}-${brut.slice(0,2)}`;
+  const ts = Date.parse(brut);
+  return Number.isFinite(ts) ? new Date(ts).toISOString().slice(0,10) : null;
+}
+
+function reconstruirePerfsArchive(historiqueJson, dateLimiteISO) {
   try {
     const lignes = JSON.parse(historiqueJson || "[]");
     if (!Array.isArray(lignes)) return {};
-    return { coursesCourues: lignes.map((c) => ({
-      participants: [{ itsHim: true, place: { place: c.place ?? null, statusArrivee: c.statut || "" }, reductionKilometrique: c.rk ?? null }],
+    // Sans date exploitable, impossible de prouver que la performance est antérieure : on l'écarte.
+    const anterieures = lignes.filter((c) => {
+      const d = dateHistoriqueISO(c?.date);
+      return d && d < dateLimiteISO;
+    }).sort((a, b) => String(dateHistoriqueISO(b.date)).localeCompare(String(dateHistoriqueISO(a.date))));
+    return { coursesCourues: anterieures.slice(0, 5).map((c) => ({
+      date: c.date, participants: [{ itsHim: true, place: { place: c.place ?? null, statusArrivee: c.statut || "" }, reductionKilometrique: c.rk ?? null }],
     })) };
   } catch { return {}; }
 }
@@ -1238,33 +1279,43 @@ async function statsBacktestMoteur(env, jours) {
   const depuis = new Date(Date.now() - jours * 86400000).toISOString().slice(0, 10);
   const [totaux, perf] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS total FROM archive_courses WHERE termine=1 AND date_iso>=?`).bind(depuis).first(),
-    env.DB.prepare(`SELECT COUNT(*) AS traitees,
-      SUM(CASE WHEN selection_json <> '[]' THEN 1 ELSE 0 END) AS courses_evaluees,
-      AVG(CASE WHEN selection_json <> '[]' THEN corrects END) AS corrects_moy,
-      AVG(CASE WHEN selection_json <> '[]' THEN tierce END) * 100 AS pct_tierce,
-      AVG(CASE WHEN selection_json <> '[]' THEN quarte END) * 100 AS pct_quarte,
-      AVG(CASE WHEN selection_json <> '[]' THEN premier_top4 END) * 100 AS pct_premier_top4,
-      AVG(CASE WHEN selection_json <> '[]' THEN marche_corrects END) AS marche_corrects_moy,
-      AVG(CASE WHEN selection_json <> '[]' THEN marche_tierce END) * 100 AS marche_pct_tierce,
-      AVG(CASE WHEN selection_json <> '[]' THEN marche_quarte END) * 100 AS marche_pct_quarte
+    env.DB.prepare(`SELECT
+      SUM(CASE WHEN statut='termine' THEN 1 ELSE 0 END) AS traitees,
+      SUM(CASE WHEN statut='erreur' THEN 1 ELSE 0 END) AS erreurs_en_attente,
+      SUM(CASE WHEN statut='abandonne' THEN 1 ELSE 0 END) AS erreurs_abandonnees,
+      SUM(CASE WHEN statut='termine' AND selection_json <> '[]' THEN 1 ELSE 0 END) AS courses_evaluees,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN corrects END) AS corrects_moy,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN tierce END) * 100 AS pct_tierce,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN quarte END) * 100 AS pct_quarte,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN premier_top4 END) * 100 AS pct_premier_top4,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN premier_gagne END) * 100 AS pct_premier_gagne,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN marche_corrects END) AS marche_corrects_moy,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN marche_tierce END) * 100 AS marche_pct_tierce,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN marche_quarte END) * 100 AS marche_pct_quarte,
+      AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN marche_premier_gagne END) * 100 AS marche_pct_premier_gagne
       FROM backtest_moteur WHERE version=? AND date_iso>=?`).bind(MOTEUR_VERSION, depuis).first(),
   ]);
   const total = Number(totaux?.total) || 0;
   const traitees = Number(perf?.traitees) || 0;
   return {
-    periode: { jours, depuis }, total_courses_archivees: total, courses_backtestees: traitees,
+    version: MOTEUR_VERSION, periode: { jours, depuis }, total_courses_archivees: total, courses_backtestees: traitees,
     courses_evaluees: Number(perf?.courses_evaluees) || 0,
+    erreurs_en_attente: Number(perf?.erreurs_en_attente) || 0,
+    erreurs_abandonnees: Number(perf?.erreurs_abandonnees) || 0,
     restantes: Math.max(0, total - traitees),
     resultats: {
       chevaux_corrects_moy_sur_4: perf?.corrects_moy == null ? null : Math.round(Number(perf.corrects_moy) * 100) / 100,
       tierce_desordre_pct: perf?.pct_tierce == null ? null : Math.round(Number(perf.pct_tierce) * 10) / 10,
       quarte_desordre_pct: perf?.pct_quarte == null ? null : Math.round(Number(perf.pct_quarte) * 10) / 10,
       premier_choix_top4_pct: perf?.pct_premier_top4 == null ? null : Math.round(Number(perf.pct_premier_top4) * 10) / 10,
+      premier_choix_gagnant_pct: perf?.pct_premier_gagne == null ? null : Math.round(Number(perf.pct_premier_gagne) * 10) / 10,
     },
     reference_marche: {
       chevaux_corrects_moy_sur_4: perf?.marche_corrects_moy == null ? null : Math.round(Number(perf.marche_corrects_moy) * 100) / 100,
       tierce_desordre_pct: perf?.marche_pct_tierce == null ? null : Math.round(Number(perf.marche_pct_tierce) * 10) / 10,
       quarte_desordre_pct: perf?.marche_pct_quarte == null ? null : Math.round(Number(perf.marche_pct_quarte) * 10) / 10,
+      premier_choix_gagnant_pct: perf?.marche_pct_premier_gagne == null ? null : Math.round(Number(perf.marche_pct_premier_gagne) * 10) / 10,
+      nature_cotes: "cotes archivées, potentiellement finales ; référence descriptive et non signal pré-course",
     },
   };
 }
@@ -1277,10 +1328,13 @@ async function executerLotBacktestMoteur(env, jours = 30, budget = 10) {
     `SELECT ac.date, ac.date_iso, ac.reunion, ac.course, ac.hippodrome, ac.discipline, ac.distance, ac.arrivee_json
      FROM archive_courses ac
      WHERE ac.termine=1 AND ac.date_iso>=?
-       AND NOT EXISTS (SELECT 1 FROM backtest_moteur bm
-         WHERE bm.date=ac.date AND bm.reunion=ac.reunion AND bm.course=ac.course AND bm.version=?)
+       AND (
+         NOT EXISTS (SELECT 1 FROM backtest_moteur bm WHERE bm.date=ac.date AND bm.reunion=ac.reunion AND bm.course=ac.course AND bm.version=?)
+         OR EXISTS (SELECT 1 FROM backtest_moteur bm WHERE bm.date=ac.date AND bm.reunion=ac.reunion AND bm.course=ac.course AND bm.version=?
+           AND bm.statut='erreur' AND bm.tentatives < 3 AND bm.created_at <= ?)
+       )
      ORDER BY ac.date_iso ASC, ac.reunion ASC, ac.course ASC LIMIT ?`
-  ).bind(depuis, MOTEUR_VERSION, budget).all();
+  ).bind(depuis, MOTEUR_VERSION, MOTEUR_VERSION, Date.now() - 15 * 60 * 1000, budget).all();
   let traitees = 0, erreurs = 0;
   for (const c of courses.results || []) {
     try {
@@ -1289,54 +1343,56 @@ async function executerLotBacktestMoteur(env, jours = 30, budget = 10) {
          FROM archive_partants WHERE date=? AND reunion=? AND course=? ORDER BY num_pmu`
       ).bind(c.date, c.reunion, c.course).all();
       const participants = (partants.results || []).map((p) => ({
-        numPmu: p.num_pmu, nom: p.cheval, driver: { nom: p.driver || "" }, entraineur: { nom: p.entraineur || "" }, musique: p.musique || "",
-        dernierRapportDirect: { rapport: p.cote }, placeCorde: p.corde, handicapPoids: p.poids,
+        numPmu: p.num_pmu, nom: p.cheval, driver: { nom: p.driver || "" }, entraineur: { nom: p.entraineur || "" },
+        // La musique et la cote de l'archive peuvent avoir été actualisées après la course : exclues du moteur rétrospectif.
+        musique: "", dernierRapportDirect: null, dernierRapportReference: null,
+        placeCorde: p.corde, handicapPoids: p.poids,
         nonPartant: !!p.non_partant,
       }));
       const performances = {};
-      for (const p of partants.results || []) performances[p.num_pmu] = reconstruirePerfsArchive(p.historique_json);
+      for (const p of partants.results || []) performances[p.num_pmu] = reconstruirePerfsArchive(p.historique_json, c.date_iso);
       const moteur = await calculerMoteurStatistique(env, c.date, c.reunion, c.course, participants,
         { hippodrome: c.hippodrome || "", discipline: c.discipline || "", distance: c.distance || 0 },
         performances, { enregistrer: false });
-      if (!moteur?.classement?.length) {
-        await env.DB.prepare(
-          `INSERT INTO backtest_moteur(date,date_iso,reunion,course,version,selection_json,corrects,tierce,quarte,premier_top4,marche_corrects,marche_tierce,marche_quarte,marche_premier_top4,echantillon_historique,created_at,classement_composants_json)
-           VALUES(?,?,?,?,?,'[]',0,0,0,0,0,0,0,0,0,?,'[]')
-           ON CONFLICT(date,reunion,course,version) DO UPDATE SET selection_json='[]',classement_composants_json='[]',created_at=excluded.created_at`
-        ).bind(c.date, c.date_iso, c.reunion, c.course, MOTEUR_VERSION, Date.now()).run();
-        traitees++;
-        continue;
+      if (!moteur?.classement?.length || moteur.classement.length < 4) {
+        throw new Error("Données insuffisantes pour produire un classement fiable");
       }
       const selection = moteur.classement.slice(0, 8).map((h) => h.numero);
-      const marche = participants.filter((p) => !p.nonPartant && Number(p.dernierRapportDirect?.rapport) > 0)
-        .sort((a, b) => Number(a.dernierRapportDirect.rapport) - Number(b.dernierRapportDirect.rapport))
-        .slice(0, 8).map((p) => p.numPmu);
+      // Référence distincte : cote enregistrée à l'archivage (souvent cote finale), pas une cote pré-course garantie.
+      const marche = (partants.results || []).filter((p) => !p.non_partant && Number(p.cote) > 1)
+        .sort((a, b) => Number(a.cote) - Number(b.cote)).slice(0, 8).map((p) => p.num_pmu);
       const arrivee = lireArrivee(c.arrivee_json);
       const e = evaluerSelection(selection, [], arrivee);
       const em = evaluerSelection(marche, [], arrivee);
       await env.DB.prepare(
-        `INSERT INTO backtest_moteur(date,date_iso,reunion,course,version,selection_json,corrects,tierce,quarte,premier_top4,marche_corrects,marche_tierce,marche_quarte,marche_premier_top4,echantillon_historique,created_at,classement_composants_json)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `INSERT INTO backtest_moteur(date,date_iso,reunion,course,version,selection_json,corrects,tierce,quarte,premier_top4,marche_corrects,marche_tierce,marche_quarte,marche_premier_top4,premier_gagne,marche_premier_gagne,echantillon_historique,created_at,classement_composants_json,statut,erreur_texte)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(date,reunion,course,version) DO UPDATE SET selection_json=excluded.selection_json,
          corrects=excluded.corrects,tierce=excluded.tierce,quarte=excluded.quarte,premier_top4=excluded.premier_top4,
          marche_corrects=excluded.marche_corrects,marche_tierce=excluded.marche_tierce,marche_quarte=excluded.marche_quarte,
-         marche_premier_top4=excluded.marche_premier_top4,echantillon_historique=excluded.echantillon_historique,
-         classement_composants_json=excluded.classement_composants_json,created_at=excluded.created_at`
+         marche_premier_top4=excluded.marche_premier_top4,premier_gagne=excluded.premier_gagne,
+         marche_premier_gagne=excluded.marche_premier_gagne,echantillon_historique=excluded.echantillon_historique,
+         classement_composants_json=excluded.classement_composants_json,created_at=excluded.created_at,
+         statut='termine',erreur_texte=NULL`
       ).bind(c.date, c.date_iso, c.reunion, c.course, MOTEUR_VERSION, JSON.stringify(selection),
         e.corrects, e.tierce ? 1 : 0, e.quarte ? 1 : 0, e.premierTop4 ? 1 : 0,
         em.corrects, em.tierce ? 1 : 0, em.quarte ? 1 : 0, em.premierTop4 ? 1 : 0,
-        moteur.echantillon, Date.now(), JSON.stringify(moteur.classement)).run();
+        e.premierGagne ? 1 : 0, em.premierGagne ? 1 : 0,
+        moteur.echantillon, Date.now(), JSON.stringify(moteur.classement), "termine", null).run();
       traitees++;
     } catch (e) {
       erreurs++;
       try {
-        await env.DB.prepare(
-          `INSERT INTO backtest_moteur(date,date_iso,reunion,course,version,selection_json,corrects,tierce,quarte,premier_top4,marche_corrects,marche_tierce,marche_quarte,marche_premier_top4,echantillon_historique,created_at,classement_composants_json)
-           VALUES(?,?,?,?,?,'[]',0,0,0,0,0,0,0,0,0,?,'[]')
-           ON CONFLICT(date,reunion,course,version) DO UPDATE SET selection_json='[]',classement_composants_json='[]',created_at=excluded.created_at`
-        ).bind(c.date, c.date_iso, c.reunion, c.course, MOTEUR_VERSION, Date.now()).run();
-        traitees++;
-      } catch {}
+        await env.DB.prepare(`INSERT INTO backtest_moteur
+          (date,date_iso,reunion,course,version,selection_json,corrects,tierce,quarte,premier_top4,created_at,statut,tentatives,erreur_texte)
+          VALUES(?,?,?,?,?,'[]',0,0,0,0,?,'erreur',1,?)
+          ON CONFLICT(date,reunion,course,version) DO UPDATE SET
+            statut=CASE WHEN backtest_moteur.tentatives + 1 >= 3 THEN 'abandonne' ELSE 'erreur' END,
+            tentatives=backtest_moteur.tentatives + 1, erreur_texte=excluded.erreur_texte, created_at=excluded.created_at`)
+          .bind(c.date,c.date_iso,c.reunion,c.course,MOTEUR_VERSION,Date.now(),String(e.message || e).slice(0,500)).run();
+      } catch (writeError) {
+        console.warn('[backtest-moteur] journalisation erreur impossible :', writeError.message);
+      }
       console.warn(`[backtest-moteur] ${c.reunion}${c.course} ${c.date} :`, e.message);
     }
   }
@@ -1402,9 +1458,22 @@ async function calibrerPoidsMoteur(env, jours = 365) {
       resultats[famille] = {statut:'echantillon_insuffisant', courses:courses.length, minimum:40};
       continue;
     }
-    const split = Math.max(25, Math.floor(courses.length*0.7));
-    const train = courses.slice(0,split), test = courses.slice(split);
-    if (test.length < 10) { resultats[famille] = {statut:'validation_insuffisante', courses:courses.length}; continue; }
+    const bornes = { debut: courses[0].date, fin: courses[courses.length - 1].date };
+    const dejaCalibre = await env.DB.prepare(`SELECT nb_courses,date_debut,date_fin,methode_version FROM moteur_poids_appris WHERE famille=?`).bind(famille).first();
+    if (dejaCalibre && dejaCalibre.methode_version === MOTEUR_VERSION &&
+        Number(dejaCalibre.nb_courses) === courses.length && dejaCalibre.date_debut === bornes.debut && dejaCalibre.date_fin === bornes.fin) {
+      resultats[famille] = {statut:'deja_calibre_sur_ce_meme_echantillon', courses:courses.length, date_debut:bornes.debut, date_fin:bornes.fin};
+      continue;
+    }
+    const nTrain = Math.floor(courses.length * 0.60);
+    const nValidation = Math.floor(courses.length * 0.20);
+    const train = courses.slice(0, nTrain);
+    const validation = courses.slice(nTrain, nTrain + nValidation);
+    const testFinal = courses.slice(nTrain + nValidation);
+    if (train.length < 25 || validation.length < 10 || testFinal.length < 10) {
+      resultats[famille] = {statut:'validation_insuffisante', courses:courses.length, apprentissage:train.length, validation:validation.length, test_final:testFinal.length};
+      continue;
+    }
     const base = normaliserPoids(await chargerPoidsAppris(env, famille), cles);
     const scoreBaseTrain = scoreJeuPoids(train,base,cles);
     let meilleur = base, meilleurTrain = scoreBaseTrain;
@@ -1421,19 +1490,25 @@ async function calibrerPoidsMoteur(env, jours = 365) {
       const score = scoreJeuPoids(train,candidat,cles);
       if (score > meilleurTrain + 0.00001) { meilleur=candidat; meilleurTrain=score; }
     }
-    const refTest = scoreJeuPoids(test,base,cles);
-    const candidatTest = scoreJeuPoids(test,meilleur,cles);
+    // Le jeu intermédiaire choisit le candidat ; le dernier bloc chronologique ne sert qu'à l'autoriser.
+    const refValidation = scoreJeuPoids(validation,base,cles);
+    const candidatValidation = scoreJeuPoids(validation,meilleur,cles);
+    const refTest = scoreJeuPoids(testFinal,base,cles);
+    const candidatTest = scoreJeuPoids(testFinal,meilleur,cles);
+    const gainValidation = candidatValidation - refValidation;
     const gain = candidatTest-refTest;
-    const valide = gain >= 0.005 && meilleurTrain >= scoreBaseTrain;
+    const valide = gainValidation >= 0.0025 && gain >= 0.005 && meilleurTrain >= scoreBaseTrain;
     if (valide) {
-      await env.DB.prepare(`INSERT INTO moteur_poids_appris(famille,poids_json,nb_courses,score_validation,score_reference,date_debut,date_fin,updated_at)
-        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(famille) DO UPDATE SET poids_json=excluded.poids_json,
+      await env.DB.prepare(`INSERT INTO moteur_poids_appris(famille,poids_json,nb_courses,score_validation,score_reference,date_debut,date_fin,updated_at,methode_version)
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(famille) DO UPDATE SET poids_json=excluded.poids_json,
         nb_courses=excluded.nb_courses,score_validation=excluded.score_validation,score_reference=excluded.score_reference,
-        date_debut=excluded.date_debut,date_fin=excluded.date_fin,updated_at=excluded.updated_at`)
-        .bind(famille,JSON.stringify(meilleur),courses.length,Number(candidatTest.toFixed(6)),Number(refTest.toFixed(6)),courses[0].date,courses[courses.length-1].date,Date.now()).run();
+        date_debut=excluded.date_debut,date_fin=excluded.date_fin,updated_at=excluded.updated_at,methode_version=excluded.methode_version`)
+        .bind(famille,JSON.stringify(meilleur),courses.length,Number(candidatTest.toFixed(6)),Number(refTest.toFixed(6)),courses[0].date,courses[courses.length-1].date,Date.now(),MOTEUR_VERSION).run();
     }
     resultats[famille] = {statut:valide?'poids_appris_actives':'conserver_poids_actuels',courses:courses.length,
-      apprentissage:train.length,validation:test.length,score_reference_pct:Number((refTest*100).toFixed(2)),
+      apprentissage:train.length,validation:validation.length,test_final:testFinal.length,
+      gain_validation_points:Number((gainValidation*100).toFixed(2)),
+      score_reference_pct:Number((refTest*100).toFixed(2)),
       score_candidat_pct:Number((candidatTest*100).toFixed(2)),gain_points:Number((gain*100).toFixed(2)),
       poids:valide?meilleur:base};
   }
