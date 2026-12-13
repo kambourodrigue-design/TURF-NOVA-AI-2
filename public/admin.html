@@ -1447,10 +1447,10 @@
     } catch(e){ statut(e.message, false); }
   });
   // --- Archive des courses : état de la base (TOTAL) + lots ---
-  const jourFr = (iso) => iso ? iso.slice(8, 10) + '/' + iso.slice(5, 7) : '?';
+  const jourFr = (iso) => iso ? iso.slice(8, 10) + '/' + iso.slice(5, 7) + '/' + iso.slice(0, 4) : '?';
   function texteEtatArchive(st){
     if(!st || !st.avec_arrivee) return 'Base : aucune course archivée pour le moment. Le rattrapage historique peut couvrir jusqu’à 3 ans selon les données PMU disponibles.';
-    return 'Base : ' + st.avec_arrivee + ' courses terminées, sur ' + (st.jours || 0) + ' jour(s) (du ' + jourFr(st.du) + ' au ' + jourFr(st.au) + ') · '
+    return 'Base : ' + st.avec_arrivee + ' courses terminées, sur ' + (st.jours || 0) + ' jour(s) avec courses (du ' + jourFr(st.du) + ' au ' + jourFr(st.au) + ') · '
       + (st.chevaux || 0) + ' chevaux' + (st.sans_arrivee ? ' · ' + st.sans_arrivee + ' sans arrivée (annulées)' : '');
   }
   function afficherEtatArchive(st){ $('archiveEtat').textContent = texteEtatArchive(st); }
@@ -1498,7 +1498,7 @@
       const d = await appeler('/api/admin/backtest-moteur?jours=' + $('perfIaJours').value);
       const r = d.resultats || {};
       const m = d.reference_marche || {};
-      $('backtestMoteurEtat').textContent = 'Backtest ' + (d.periode?.jours || '?') + ' jours : ' + (d.courses_evaluees || 0) + ' courses évaluées / ' + (d.total_courses_archivees || 0) + ' archivées · reste ' + (d.restantes || 0) + ' · Moteur ' + (r.chevaux_corrects_moy_sur_4 == null ? '—' : r.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (r.tierce_desordre_pct == null ? '—' : r.tierce_desordre_pct + '%') + ', quarté ' + (r.quarte_desordre_pct == null ? '—' : r.quarte_desordre_pct + '%') + ') · Marché ' + (m.chevaux_corrects_moy_sur_4 == null ? '—' : m.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (m.tierce_desordre_pct == null ? '—' : m.tierce_desordre_pct + '%') + ', quarté ' + (m.quarte_desordre_pct == null ? '—' : m.quarte_desordre_pct + '%') + ')';
+      $('backtestMoteurEtat').textContent = 'Backtest v' + (d.version || '?') + ' · ' + (d.periode?.jours || '?') + ' jours : ' + (d.courses_evaluees || 0) + ' courses évaluées / ' + (d.total_courses_archivees || 0) + ' archivées · reste ' + (d.restantes || 0) + ' · erreurs en attente ' + (d.erreurs_en_attente || 0) + ' · abandonnées ' + (d.erreurs_abandonnees || 0) + ' · Moteur ' + (r.chevaux_corrects_moy_sur_4 == null ? '—' : r.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (r.tierce_desordre_pct == null ? '—' : r.tierce_desordre_pct + '%') + ', quarté ' + (r.quarte_desordre_pct == null ? '—' : r.quarte_desordre_pct + '%') + ', 1er gagnant ' + (r.premier_choix_gagnant_pct == null ? '—' : r.premier_choix_gagnant_pct + '%') + ') · Marché clôture ' + (m.chevaux_corrects_moy_sur_4 == null ? '—' : m.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (m.tierce_desordre_pct == null ? '—' : m.tierce_desordre_pct + '%') + ', quarté ' + (m.quarte_desordre_pct == null ? '—' : m.quarte_desordre_pct + '%') + ', 1er gagnant ' + (m.premier_choix_gagnant_pct == null ? '—' : m.premier_choix_gagnant_pct + '%') + '). Référence marché basée sur les cotes archivées, potentiellement finales.';
     } catch(e) { $('backtestMoteurEtat').textContent = 'Backtest indisponible : ' + e.message; }
   }
   $('backtestMoteurBtn').addEventListener('click', async () => {
@@ -1521,7 +1521,7 @@
         const d = await appeler('/api/admin/backtest-moteur', 'POST', { jours: Number($('perfIaJours').value), budget: 10 });
         total += d.traitees || 0;
         const st = d.stats || {};
-        $('backtestMoteurEtat').textContent = 'Backtest automatique : +' + total + ' courses traitées · ' + (st.courses_evaluees || 0) + ' évaluées · reste ' + (st.restantes || 0);
+        $('backtestMoteurEtat').textContent = 'Backtest automatique : +' + total + ' courses traitées · ' + (st.courses_evaluees || 0) + ' évaluées · reste ' + (st.restantes || 0) + ' · erreurs ' + (st.erreurs_en_attente || 0);
         if((st.restantes || 0) === 0){ fin = 'Backtest terminé sur la période sélectionnée.'; break; }
         if(!d.traitees){ fin = 'Aucune nouvelle course traitée ; vérifie les archives disponibles.'; break; }
       } catch(e) { fin = 'Interrompu : ' + e.message; break; }
@@ -1535,7 +1535,7 @@
   $('calibrerMoteurBtn').addEventListener('click', async () => {
     const btn = $('calibrerMoteurBtn');
     btn.disabled = true; btn.textContent = 'Apprentissage…';
-    $('calibrationMoteurEtat').textContent = 'Analyse des prédictions archivées et validation sur les courses les plus récentes…';
+    $('calibrationMoteurEtat').textContent = 'Recherche sur les courses anciennes, contrôle intermédiaire et test final chronologique indépendant…';
     try {
       const d = await appeler('/api/admin/calibrer-moteur', 'POST', { jours: Math.max(365, Number($('perfIaJours').value) || 365) });
       const lignes = Object.entries(d.resultats || {}).map(([famille,r]) => {
