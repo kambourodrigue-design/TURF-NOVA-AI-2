@@ -945,7 +945,7 @@ function classifierDiscipline(discipline, categorieParticularite) {
 // Le score est un indice de classement (0-100), PAS une probabilité de gagner.
 // Les historiques utilisés sont strictement antérieurs à la date de la course.
 // ============================================================================
-const MOTEUR_VERSION = "2.3.0";
+const MOTEUR_VERSION = "2.4.0";
 const POIDS_MOTEUR = {
   PLAT: { forme: 30, historique: 20, driver: 10, entraineur: 10, poids: 10, marche: 10, regularite: 5, corde: 5 },
   TROT: { forme: 25, historique: 15, driver: 15, entraineur: 5, chrono: 25, marche: 10, regularite: 5 },
@@ -1251,6 +1251,12 @@ async function assurerTableBacktestMoteur(env) {
 function dateHistoriqueISO(valeur) {
   if (valeur == null || valeur === "") return null;
   const brut = String(valeur);
+  // Le PMU date l'historique en timestamp (secondes ou millisecondes), que Date.parse refuse.
+  // Jour calculé à l'heure de Paris : en UTC, la course testée passerait pour celle de la veille.
+  if (/^\d{9,13}$/.test(brut) && !/^(19|20)\d{6}$/.test(brut)) {
+    const d = new Date(brut.length <= 10 ? Number(brut) * 1000 : Number(brut));
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+  }
   if (/^\d{4}-\d{2}-\d{2}/.test(brut)) return brut.slice(0, 10);
   if (/^\d{8}$/.test(brut)) return `${brut.slice(0,4)}-${brut.slice(4,6)}-${brut.slice(6,8)}`;
   if (/^\d{2}\/\d{2}\/\d{4}$/.test(brut)) return `${brut.slice(6,10)}-${brut.slice(3,5)}-${brut.slice(0,2)}`;
@@ -1283,6 +1289,7 @@ async function statsBacktestMoteur(env, jours) {
       SUM(CASE WHEN statut='termine' THEN 1 ELSE 0 END) AS traitees,
       SUM(CASE WHEN statut='erreur' THEN 1 ELSE 0 END) AS erreurs_en_attente,
       SUM(CASE WHEN statut='abandonne' THEN 1 ELSE 0 END) AS erreurs_abandonnees,
+      SUM(CASE WHEN statut='incomplet' THEN 1 ELSE 0 END) AS incompletes,
       SUM(CASE WHEN statut='termine' AND selection_json <> '[]' THEN 1 ELSE 0 END) AS courses_evaluees,
       AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN corrects END) AS corrects_moy,
       AVG(CASE WHEN statut='termine' AND selection_json <> '[]' THEN tierce END) * 100 AS pct_tierce,
@@ -1302,7 +1309,8 @@ async function statsBacktestMoteur(env, jours) {
     courses_evaluees: Number(perf?.courses_evaluees) || 0,
     erreurs_en_attente: Number(perf?.erreurs_en_attente) || 0,
     erreurs_abandonnees: Number(perf?.erreurs_abandonnees) || 0,
-    restantes: Math.max(0, total - traitees),
+    arrivees_incompletes: Number(perf?.incompletes) || 0,
+    restantes: Math.max(0, total - traitees - (Number(perf?.erreurs_abandonnees) || 0) - (Number(perf?.incompletes) || 0)),
     resultats: {
       chevaux_corrects_moy_sur_4: perf?.corrects_moy == null ? null : Math.round(Number(perf.corrects_moy) * 100) / 100,
       tierce_desordre_pct: perf?.pct_tierce == null ? null : Math.round(Number(perf.pct_tierce) * 10) / 10,
@@ -1335,9 +1343,20 @@ async function executerLotBacktestMoteur(env, jours = 30, budget = 10) {
        )
      ORDER BY ac.date_iso ASC, ac.reunion ASC, ac.course ASC LIMIT ?`
   ).bind(depuis, MOTEUR_VERSION, MOTEUR_VERSION, Date.now() - 15 * 60 * 1000, budget).all();
-  let traitees = 0, erreurs = 0;
+  let traitees = 0, erreurs = 0, incompletes = 0;
   for (const c of courses.results || []) {
     try {
+      // Sans les 4 premières places officielles, la course ne peut pas être notée :
+      // la compter comme un échec fausserait les taux.
+      if (lireArrivee(c.arrivee_json).filter((a) => a.place <= 4).length < 4) {
+        await env.DB.prepare(`INSERT INTO backtest_moteur
+          (date,date_iso,reunion,course,version,selection_json,corrects,tierce,quarte,premier_top4,created_at,statut)
+          VALUES(?,?,?,?,?,'[]',0,0,0,0,?,'incomplet')
+          ON CONFLICT(date,reunion,course,version) DO UPDATE SET statut='incomplet', created_at=excluded.created_at`)
+          .bind(c.date, c.date_iso, c.reunion, c.course, MOTEUR_VERSION, Date.now()).run();
+        incompletes++;
+        continue;
+      }
       const partants = await env.DB.prepare(
         `SELECT num_pmu, cheval, driver, entraineur, musique, cote, corde, poids, non_partant, historique_json
          FROM archive_partants WHERE date=? AND reunion=? AND course=? ORDER BY num_pmu`
@@ -1396,7 +1415,7 @@ async function executerLotBacktestMoteur(env, jours = 30, budget = 10) {
       console.warn(`[backtest-moteur] ${c.reunion}${c.course} ${c.date} :`, e.message);
     }
   }
-  return { traitees, erreurs, stats: await statsBacktestMoteur(env, jours) };
+  return { traitees, erreurs, incompletes, stats: await statsBacktestMoteur(env, jours) };
 }
 
 // Apprentissage prudent des poids à partir des prédictions réellement archivées avant course.
