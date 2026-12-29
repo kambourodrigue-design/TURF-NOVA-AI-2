@@ -1498,7 +1498,7 @@
       const d = await appeler('/api/admin/backtest-moteur?jours=' + $('perfIaJours').value);
       const r = d.resultats || {};
       const m = d.reference_marche || {};
-      $('backtestMoteurEtat').textContent = 'Backtest v' + (d.version || '?') + ' · ' + (d.periode?.jours || '?') + ' jours : ' + (d.courses_evaluees || 0) + ' courses évaluées / ' + (d.total_courses_archivees || 0) + ' archivées · reste ' + (d.restantes || 0) + ' · erreurs en attente ' + (d.erreurs_en_attente || 0) + ' · abandonnées ' + (d.erreurs_abandonnees || 0) + ' · Moteur ' + (r.chevaux_corrects_moy_sur_4 == null ? '—' : r.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (r.tierce_desordre_pct == null ? '—' : r.tierce_desordre_pct + '%') + ', quarté ' + (r.quarte_desordre_pct == null ? '—' : r.quarte_desordre_pct + '%') + ', 1er gagnant ' + (r.premier_choix_gagnant_pct == null ? '—' : r.premier_choix_gagnant_pct + '%') + ') · Marché clôture ' + (m.chevaux_corrects_moy_sur_4 == null ? '—' : m.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (m.tierce_desordre_pct == null ? '—' : m.tierce_desordre_pct + '%') + ', quarté ' + (m.quarte_desordre_pct == null ? '—' : m.quarte_desordre_pct + '%') + ', 1er gagnant ' + (m.premier_choix_gagnant_pct == null ? '—' : m.premier_choix_gagnant_pct + '%') + '). Référence marché basée sur les cotes archivées, potentiellement finales.';
+      $('backtestMoteurEtat').textContent = 'Backtest v' + (d.version || '?') + ' · ' + (d.periode?.jours || '?') + ' jours : ' + (d.courses_evaluees || 0) + ' courses évaluées / ' + (d.total_courses_archivees || 0) + ' archivées · reste ' + (d.restantes || 0) + ' · erreurs en attente ' + (d.erreurs_en_attente || 0) + ' · abandonnées ' + (d.erreurs_abandonnees || 0) + ' · arrivées incomplètes ' + (d.arrivees_incompletes || 0) + ' · Moteur ' + (r.chevaux_corrects_moy_sur_4 == null ? '—' : r.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (r.tierce_desordre_pct == null ? '—' : r.tierce_desordre_pct + '%') + ', quarté ' + (r.quarte_desordre_pct == null ? '—' : r.quarte_desordre_pct + '%') + ', 1er gagnant ' + (r.premier_choix_gagnant_pct == null ? '—' : r.premier_choix_gagnant_pct + '%') + ') · Marché clôture ' + (m.chevaux_corrects_moy_sur_4 == null ? '—' : m.chevaux_corrects_moy_sur_4 + '/4') + ' (tiercé ' + (m.tierce_desordre_pct == null ? '—' : m.tierce_desordre_pct + '%') + ', quarté ' + (m.quarte_desordre_pct == null ? '—' : m.quarte_desordre_pct + '%') + ', 1er gagnant ' + (m.premier_choix_gagnant_pct == null ? '—' : m.premier_choix_gagnant_pct + '%') + '). Référence marché basée sur les cotes archivées, potentiellement finales.';
     } catch(e) { $('backtestMoteurEtat').textContent = 'Backtest indisponible : ' + e.message; }
   }
   $('backtestMoteurBtn').addEventListener('click', async () => {
@@ -1523,7 +1523,8 @@
         const st = d.stats || {};
         $('backtestMoteurEtat').textContent = 'Backtest automatique : +' + total + ' courses traitées · ' + (st.courses_evaluees || 0) + ' évaluées · reste ' + (st.restantes || 0) + ' · erreurs ' + (st.erreurs_en_attente || 0);
         if((st.restantes || 0) === 0){ fin = 'Backtest terminé sur la période sélectionnée.'; break; }
-        if(!d.traitees){ fin = 'Aucune nouvelle course traitée ; vérifie les archives disponibles.'; break; }
+        // Un lot entièrement en erreur ou incomplet n'arrête pas la boucle : les courses suivantes restent à traiter.
+        if(!d.traitees && !d.erreurs && !d.incompletes){ fin = 'Il ne reste que des courses en erreur, à retenter dans 15 minutes.'; break; }
       } catch(e) { fin = 'Interrompu : ' + e.message; break; }
     }
     backtestAutoEnCours = false; btn.textContent = 'Backtest moteur (auto)';

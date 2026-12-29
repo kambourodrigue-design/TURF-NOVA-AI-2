@@ -319,6 +319,15 @@
     .header-actions .link-muted{min-width:80px; font-size:13px;}
     .header-actions #btnCreerCompte, .header-actions #btnDeconnexion{margin-left:auto;}
   }
+  /* Admin, mode clair/sombre et cloche : affichage compact. */
+  .header-actions #btnAdmin, .header-actions #btnThemeToggle, .header-actions #btnActiverNotifs{
+    min-height:32px; height:32px; font-size:12px; gap:5px;
+  }
+  .header-actions #btnAdmin{padding:0 10px;}
+  .header-actions #btnThemeToggle{width:32px; padding:0; font-size:14px;}
+  .header-actions #btnActiverNotifs{min-width:32px; padding:0 8px; font-size:14px;}
+  .header-actions #btnActiverNotifs .btn-notifs-label{font-size:12px;}
+  .header-actions #btnActiverNotifs.notifs-on::after{width:13px; height:13px; font-size:8px; top:-5px; right:-5px;}
   .btn-gold{
     background:var(--gold); color:#0c0c0d; font-weight:600; font-size:14px;
     padding:11px 20px; border-radius:3px; transition:background .2s, transform .2s;
@@ -2212,22 +2221,12 @@
     if (installBanniereTimer) { clearTimeout(installBanniereTimer); installBanniereTimer = null; }
   }
 
-  // Bannière en haut de page, comme la bannière notifs : ne s'affiche pas si le
-  // site tourne déjà en mode "installé", et disparaît automatiquement après 15s
-  // pour ne pas gêner la lecture si l'utilisateur ne réagit pas.
-  if (installBanniere && !dejaInstalle) {
-    installBanniere.style.display = 'block';
-    installBanniereTimer = setTimeout(cacherInstallBanniere, 15000);
-  }
+  // Bannière d'installation désactivée à l'ouverture. Pour la réactiver :
+  // installBanniere.style.display = 'block' (si !dejaInstalle).
 
-  // On ne bloque pas l'affichage automatique de Chrome ici : c'est justement lui qui
-  // produit la bannière native (icône + nom de l'app + bouton "Installer" dans un
-  // bandeau en haut) que tu voulais reproduire — pas la peine de la refaire en CSS,
-  // le navigateur s'en charge tout seul dès que le site remplit les critères PWA.
-  // On garde quand même une référence à l'événement pour la bannière du haut, qui
-  // sert de solution de secours (visite où Chrome ne la déclenche pas tout seul,
-  // ou navigateur qui ne montre jamais de bannière automatique).
+  // preventDefault() bloque aussi la bannière d'installation native de Chrome.
   window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
     inviteInstallation = e;
   });
 
