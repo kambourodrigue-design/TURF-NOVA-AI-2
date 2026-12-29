@@ -599,6 +599,7 @@
               <button type="button" class="btn-primary" id="perfIaBtn">Calculer</button>
               <button type="button" class="btn-outline" id="archiveLotBtn" title="Archive un lot de courses (arrivées, cotes, historiques)">Archiver un lot de courses</button>
               <button type="button" class="btn-outline" id="archiveAutoBtn" title="Enchaîne les lots automatiquement jusqu'à ce que tout soit archivé (garde cette page ouverte)">Tout archiver (auto)</button>
+              <button type="button" class="btn-outline" id="rattrapageBtn" title="Complète driver, entraîneur et historique des courses déjà archivées, sur la période choisie">Rattraper l’historique</button>
               <button type="button" class="btn-outline" id="backtestMoteurBtn" title="Rejoue le moteur statistique sur les courses historiques archivées, sans appeler les IA">Backtest moteur (lot)</button>
               <button type="button" class="btn-outline" id="backtestMoteurAutoBtn" title="Enchaîne les lots de backtest sur la période sélectionnée">Backtest moteur (auto)</button>
               <button type="button" class="btn-outline" id="calibrerMoteurBtn" title="Teste de nouvelles pondérations sur les prédictions réellement archivées, avec validation chronologique">Calibrer les poids</button>
@@ -1483,6 +1484,8 @@
         ajoutees += d.bilan.traitees;
         afficherEtatArchive(d.stats);
         statut('Archivage automatique… +' + ajoutees + ' course(s) depuis le début (lot ' + (i + 1) + ')');
+        const ko = (d.bilan.jours || []).find(j => j.erreur || j.erreurs);
+        if(ko && !d.bilan.termine && !d.bilan.traitees){ fin = 'Bloqué au ' + ko.date + ' : ' + (ko.erreur || ko.erreurs + ' course(s) en erreur'); break; }
         if(d.bilan.termine){ fin = 'Terminé ✓ tout est à jour (+' + ajoutees + ' course(s))'; break; }
         lotsVides = d.bilan.traitees === 0 ? lotsVides + 1 : 0;
         if(lotsVides >= 2){ fin = 'Plus rien à archiver pour le moment (+' + ajoutees + ' course(s))'; break; }
@@ -1492,6 +1495,26 @@
     statut(fin || ('Arrêté (+' + ajoutees + ' course(s))'));
   });
   rafraichirEtatArchive();
+
+  let rattrapageEnCours = false, rattrapageStop = false;
+  $('rattrapageBtn').addEventListener('click', async () => {
+    const btn = $('rattrapageBtn');
+    if(rattrapageEnCours){ rattrapageStop = true; btn.textContent = 'Arrêt en cours…'; return; }
+    rattrapageEnCours = true; rattrapageStop = false; btn.textContent = '⏹ Arrêter';
+    let total = 0, histo = 0, fin = '';
+    while(!rattrapageStop){
+      try {
+        const { bilan: b } = await appeler('/api/admin/archive-historique', 'POST', { rattrapage: true, jours: Number($('perfIaJours').value) });
+        if(!b.ok || b.erreur){ fin = 'Interrompu : ' + b.erreur; break; }
+        if(b.termine){ fin = 'Rattrapage terminé sur la période ✓'; break; }
+        total += b.traitees; histo += b.avec_historique;
+        statut('Rattrapage : ' + total + ' course(s), ' + histo + ' avec historique · rendu au ' + b.date);
+        if(!b.avec_historique){ fin = 'Arrêt : le PMU ne renvoie aucun historique pour ce lot (' + b.avec_driver + ' course(s) avec driver).'; break; }
+      } catch(e){ fin = 'Interrompu : ' + e.message; break; }
+    }
+    rattrapageEnCours = false; btn.textContent = 'Rattraper l’historique';
+    statut((fin || 'Arrêté') + ' (' + total + ' course(s), ' + histo + ' avec historique)');
+  });
 
   async function rafraichirBacktestMoteur() {
     try {
@@ -1532,6 +1555,7 @@
     statut(fin || ('Backtest arrêté après +' + total + ' courses.'));
   });
   rafraichirBacktestMoteur();
+  $('perfIaJours').addEventListener('change', rafraichirBacktestMoteur);
 
   $('calibrerMoteurBtn').addEventListener('click', async () => {
     const btn = $('calibrerMoteurBtn');
