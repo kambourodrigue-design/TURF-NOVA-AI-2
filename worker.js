@@ -22,6 +22,11 @@ function todayISO() {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+// Le PMU donne driver / entraîneur en texte simple ; certains objets portent un champ « nom ».
+function nomPersonne(x) {
+  return typeof x === "string" ? x.trim() : x?.nom || "";
+}
+
 async function fetchJSON(url) {
   const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
   if (!res.ok) throw new Error(`PMU a répondu ${res.status} sur ${url}`);
@@ -42,7 +47,7 @@ async function getFavori(date, numReunion, numCourse) {
         favori = {
           numero: p.numPmu,
           nom: p.nom,
-          jockey: p.driver?.nom || p.entraineur?.nom || "",
+          jockey: nomPersonne(p?.driver) || nomPersonne(p?.entraineur) || "",
           cote,
         };
       }
@@ -69,7 +74,7 @@ async function getArrivee(date, numReunion, numCourse) {
       position: p.ordreArrivee,
       numero: p.numPmu,
       nom: p.nom,
-      jockey: p.driver?.nom || p.entraineur?.nom || "",
+      jockey: nomPersonne(p?.driver) || nomPersonne(p?.entraineur) || "",
       cote: coteMarche(p),
     }));
   } catch {
@@ -356,13 +361,15 @@ async function archiverCourse(env, dateParam, numReunion, infoCourse, hippodrome
            (date, date_iso, reunion, course, num_pmu, cheval, driver, entraineur, age, sexe, musique, cote, corde, poids, oeilleres, gains_carriere, non_partant, place_arrivee, historique_json, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (date, reunion, course, num_pmu) DO UPDATE SET
+           driver = COALESCE(NULLIF(excluded.driver, ''), archive_partants.driver),
+           entraineur = COALESCE(NULLIF(excluded.entraineur, ''), archive_partants.entraineur),
            cote = excluded.cote, non_partant = excluded.non_partant, place_arrivee = excluded.place_arrivee,
            musique = excluded.musique, gains_carriere = excluded.gains_carriere,
            historique_json = COALESCE(excluded.historique_json, archive_partants.historique_json),
            updated_at = excluded.updated_at`
       ).bind(
         dateParam, dateISO, reunionCode, courseCode, p.numPmu, p.nom || "",
-        p.driver?.nom || "", p.entraineur?.nom || "", p.age ?? null, p.sexe || "", p.musique || "",
+        nomPersonne(p?.driver) || "", nomPersonne(p?.entraineur) || "", p.age ?? null, p.sexe || "", p.musique || "",
         coteMarche(p, termine > 0), p.placeCorde ?? null, p.handicapPoids ?? null,
         p.oeilleres || "", p.gainsParticipant?.gainsCarriere ?? null, p.nonPartant ? 1 : 0,
         p.ordreArrivee > 0 ? p.ordreArrivee : null, compacterHistorique(perfs[p.numPmu]), now
@@ -475,6 +482,52 @@ async function archiverHistoriqueCourses(env, { profondeur = ARCHIVE_PROFONDEUR_
   return bilan;
 }
 
+// Complète driver, entraîneur et historique des courses déjà archivées, de la plus récente à la plus
+// ancienne. Ne touche ni aux arrivées ni aux cotes.
+const ARCHIVE_KV_RATTRAPAGE = "archive:rattrapage-v1";
+async function rattraperHistorique(env, { jours = 60, budget = 6 } = {}) {
+  if (!env.DB || !env.CACHE_KV) return { ok: false, erreur: "Base D1 ou KV indisponible" };
+  await assurerTablesArchive(env);
+  const depuis = new Date(Date.now() - jours * 86400000).toISOString().slice(0, 10);
+  let [dateISO, reunion, course] = (await env.CACHE_KV.get(ARCHIVE_KV_RATTRAPAGE) || "9999-99-99|~|~").split("|");
+  const { results = [] } = await env.DB.prepare(
+    `SELECT date, date_iso, reunion, course FROM archive_courses
+     WHERE termine=1 AND date_iso>=? AND (date_iso, reunion, course) < (?, ?, ?)
+     ORDER BY date_iso DESC, reunion DESC, course DESC LIMIT ?`
+  ).bind(depuis, dateISO, reunion, course, budget).all();
+  const bilan = { ok: true, traitees: 0, avec_historique: 0, avec_driver: 0, termine: results.length === 0, erreur: null, date: null };
+  let position = null;
+  for (const c of results) {
+    try {
+      const [data, perfs] = await Promise.all([
+        fetchJSON(`${PMU_BASE}/programme/${c.date}/${c.reunion}/${c.course}/participants`),
+        fetchPerformancesDetaillees(c.date, c.reunion, c.course),
+      ]);
+      let historique = false, driver = false;
+      const stmts = (data.participants || []).filter((p) => p.numPmu != null).map((p) => {
+        const h = compacterHistorique(perfs[p.numPmu]);
+        historique ||= !!h; driver ||= !!nomPersonne(p.driver);
+        return env.DB.prepare(
+          `UPDATE archive_partants SET driver=COALESCE(NULLIF(?, ''), driver), entraineur=COALESCE(NULLIF(?, ''), entraineur),
+             historique_json=COALESCE(?, historique_json) WHERE date=? AND reunion=? AND course=? AND num_pmu=?`
+        ).bind(nomPersonne(p.driver), nomPersonne(p.entraineur), h, c.date, c.reunion, c.course, p.numPmu);
+      });
+      if (stmts.length) await env.DB.batch(stmts);
+      if (historique) bilan.avec_historique++;
+      if (driver) bilan.avec_driver++;
+    } catch (e) {
+      // 404 : course retirée du PMU, on passe. Autre erreur : on s'arrête pour la retenter.
+      if (!/PMU a répondu 404/.test(String(e.message))) { bilan.erreur = e.message; break; }
+    }
+    bilan.traitees++;
+    bilan.date = c.date_iso;
+    position = `${c.date_iso}|${c.reunion}|${c.course}`;
+  }
+  // Un lot sans aucun historique signale une source PMU en panne : la position n'avance pas.
+  if (position && (bilan.avec_historique > 0 || bilan.traitees === 0)) await env.CACHE_KV.put(ARCHIVE_KV_RATTRAPAGE, position);
+  return bilan;
+}
+
 async function statsArchive(env) {
   await assurerTablesArchive(env);
   const c = await env.DB.prepare(
@@ -501,6 +554,10 @@ async function handleAdminArchive(request, env) {
       try { body = await request.json(); } catch { /* corps optionnel */ }
       const budget = Math.max(1, Math.min(25, parseInt(body.budget, 10) || ARCHIVE_MAX_COURSES_PAR_RUN));
       const profondeur = Math.max(0, Math.min(1095, parseInt(body.profondeur, 10) || ARCHIVE_PROFONDEUR_JOURS));
+      if (body.rattrapage) {
+        const jours = Math.max(1, Math.min(1095, parseInt(body.jours, 10) || 60));
+        return new Response(JSON.stringify({ bilan: await rattraperHistorique(env, { jours }) }), { headers: corsHeaders });
+      }
       const bilan = await archiverHistoriqueCourses(env, { profondeur, budget });
       return new Response(JSON.stringify({ bilan, stats: await statsArchive(env) }), { headers: corsHeaders });
     }
@@ -891,18 +948,19 @@ function chiffreDuJour(dateStr) {
 // course à l'autre malgré des distances différentes). Bien plus riche et
 // vérifiable que la simple chaîne "musique" utilisée jusqu'ici.
 async function fetchPerformancesDetaillees(date, reunion, course) {
-  try {
-    const data = await fetchJSON(
-      `${PMU_BASE}/programme/${date}/${reunion}/${course}/performances-detaillees`
-    );
-    const map = {};
-    for (const p of data.participants || []) {
-      if (p.numPmu != null) map[p.numPmu] = p;
-    }
-    return map;
-  } catch {
-    return {};
+  const chemin = `programme/${date}/${reunion}/${course}/performances-detaillees`;
+  // Le serveur « offline » ne sert pas toujours l'historique : repli sur le serveur « online ».
+  for (const url of [`${PMU_BASE}/${chemin}`, `${PMU_BASE.replace("//offline.", "//online.")}/${chemin}/pretty`]) {
+    try {
+      const data = await fetchJSON(url);
+      const map = {};
+      for (const p of data.participants || []) {
+        if (p.numPmu != null) map[p.numPmu] = p;
+      }
+      if (Object.keys(map).length) return map;
+    } catch { /* source suivante */ }
   }
+  return {};
 }
 
 // Résume les 3 dernières courses d'un cheval à partir de
@@ -945,7 +1003,7 @@ function classifierDiscipline(discipline, categorieParticularite) {
 // Le score est un indice de classement (0-100), PAS une probabilité de gagner.
 // Les historiques utilisés sont strictement antérieurs à la date de la course.
 // ============================================================================
-const MOTEUR_VERSION = "2.4.0";
+const MOTEUR_VERSION = "2.5.0";
 const POIDS_MOTEUR = {
   PLAT: { forme: 30, historique: 20, driver: 10, entraineur: 10, poids: 10, marche: 10, regularite: 5, corde: 5 },
   TROT: { forme: 25, historique: 15, driver: 15, entraineur: 5, chrono: 25, marche: 10, regularite: 5 },
@@ -1073,7 +1131,7 @@ async function assurerTableMoteur(env) {
   tableMoteurPrete = true;
 }
 
-async function chargerStatsHistoriques(env, participants, courseInfo, date) {
+async function chargerStatsHistoriques(env, participants, courseInfo, date, strict = false) {
   const historiqueChevaux = new Map();
   const historiqueDrivers = new Map();
   const historiqueEntraineurs = new Map();
@@ -1116,7 +1174,7 @@ async function chargerStatsHistoriques(env, participants, courseInfo, date) {
        GROUP BY ap.corde`
     ).bind(dateISO, hippodrome, hippodrome, discipline, `%${discipline}%`, distance, Math.max(0, distance - 300), distance + 300).all();
     for (const r of rowsCordes.results || []) historiqueCordes.set(Number(r.corde), r);
-    const drivers = [...new Set(participants.map((p) => String(p.driver?.nom || "").trim()).filter(Boolean))].slice(0, 30);
+    const drivers = [...new Set(participants.map((p) => String(nomPersonne(p?.driver) || "").trim()).filter(Boolean))].slice(0, 30);
     if (drivers.length) {
       const marks = drivers.map(() => "?").join(",");
       const rows = await env.DB.prepare(
@@ -1131,7 +1189,7 @@ async function chargerStatsHistoriques(env, participants, courseInfo, date) {
       ).bind(dateISO, ...drivers, discipline, `%${discipline}%`).all();
       for (const r of rows.results || []) historiqueDrivers.set(r.driver, r);
     }
-    const entraineurs = [...new Set(participants.map((p) => String(p.entraineur?.nom || "").trim()).filter(Boolean))].slice(0, 30);
+    const entraineurs = [...new Set(participants.map((p) => String(nomPersonne(p?.entraineur) || "").trim()).filter(Boolean))].slice(0, 30);
     if (entraineurs.length) {
       const marks = entraineurs.map(() => "?").join(",");
       const rows = await env.DB.prepare(
@@ -1147,6 +1205,8 @@ async function chargerStatsHistoriques(env, participants, courseInfo, date) {
       for (const r of rows.results || []) historiqueEntraineurs.set(r.entraineur, r);
     }
   } catch (e) {
+    // En backtest, une course notée sans ses statistiques fausserait les taux : l'erreur remonte.
+    if (strict) throw e;
     console.warn("[moteur-stats] historique indisponible, score courant utilisé :", e.message);
   }
   const echantillon = [...historiqueChevaux.values()].reduce((n, r) => n + (Number(r.starts) || 0), 0);
@@ -1158,7 +1218,7 @@ async function calculerMoteurStatistique(env, date, reunion, course, participant
   if (!actifs.length) return null;
   const famille = classifierDiscipline(courseInfo.discipline, courseInfo.categorieParticularite);
   const poids = options.poids || await chargerPoidsAppris(env, famille);
-  const archives = await chargerStatsHistoriques(env, actifs, courseInfo, date);
+  const archives = await chargerStatsHistoriques(env, actifs, courseInfo, date, options.strict);
   const cotes = classerValeurs(actifs, (p) => coteMarche(p), true);
   const chronos = classerValeurs(actifs, (p) => {
     const h = extraireHistorique(performancesParNumero[p.numPmu], p.musique);
@@ -1168,8 +1228,8 @@ async function calculerMoteurStatistique(env, date, reunion, course, participant
   const details = actifs.map((p) => {
     const hist = extraireHistorique(performancesParNumero[p.numPmu], p.musique);
     const forme = scoreForme(hist);
-    const driver = String(p.driver?.nom || "").trim();
-    const entraineur = String(p.entraineur?.nom || "").trim();
+    const driver = String(nomPersonne(p?.driver) || "").trim();
+    const entraineur = String(nomPersonne(p?.entraineur) || "").trim();
     const histCheval = archives.chevaux.get(String(p.nom || "").trim());
     const histDriver = archives.drivers.get(driver);
     const histEntraineur = archives.entraineurs.get(entraineur);
@@ -1194,7 +1254,9 @@ async function calculerMoteurStatistique(env, date, reunion, course, participant
       historiqueEntraineur: Number(histEntraineur?.starts) || 0,
     };
   });
-  details.sort((a, b) => b.score - a.score || a.numero - b.numero);
+  // Égalités départagées par un tirage stable propre à la course, pas par le numéro PMU.
+  const alea = (n) => [...`${date}${reunion}${course}-${n}`].reduce((h, ch) => Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261);
+  details.sort((a, b) => b.score - a.score || alea(a.numero) - alea(b.numero));
   const classement = details.map((x, i) => ({ ...x, position: i + 1 }));
   const resultat = { version: MOTEUR_VERSION, famille, poids, classement, echantillon: archives.echantillon };
   if (env.DB && options.enregistrer !== false) {
@@ -1372,7 +1434,8 @@ async function executerLotBacktestMoteur(env, jours = 30, budget = 10) {
       for (const p of partants.results || []) performances[p.num_pmu] = reconstruirePerfsArchive(p.historique_json, c.date_iso);
       const moteur = await calculerMoteurStatistique(env, c.date, c.reunion, c.course, participants,
         { hippodrome: c.hippodrome || "", discipline: c.discipline || "", distance: c.distance || 0 },
-        performances, { enregistrer: false });
+        // Poids initiaux : des poids appris sur ces mêmes courses gonfleraient les taux.
+        performances, { enregistrer: false, strict: true, poids: POIDS_MOTEUR[classifierDiscipline(c.discipline)] });
       if (!moteur?.classement?.length || moteur.classement.length < 4) {
         throw new Error("Données insuffisantes pour produire un classement fiable");
       }
@@ -1631,7 +1694,7 @@ function buildPrompt(participants, courseInfo, date, performancesParNumero = {},
     .filter((p) => !p.nonPartant)
     .map((p) => {
       const cote = coteMarche(p);
-      const jockey = p.driver?.nom || p.entraineur?.nom || "inconnu";
+      const jockey = nomPersonne(p?.driver) || nomPersonne(p?.entraineur) || "inconnu";
       const musique = p.musique || "non renseignée";
       const age = p.age != null ? `${p.age} ans` : "âge inconnu";
       const sexe = p.sexe || "";
@@ -2478,7 +2541,7 @@ async function enregistrerFeatures(env, date, reunion, course, participants, cou
           p.musique || "",
           p.placeCorde ?? null,
           p.handicapPoids ?? null,
-          p.driver?.nom || p.entraineur?.nom || "",
+          nomPersonne(p?.driver) || nomPersonne(p?.entraineur) || "",
           p.age ?? null,
           p.sexe || "",
           p.oeilleres || "",
@@ -3993,7 +4056,7 @@ function construireSelectionGratuite(participants, quarte8, jockeysEnForme) {
   const favoris = partants.slice().sort((a, b) => cote(a) - cote(b) || a.numPmu - b.numPmu).slice(0, GRATUIT_NB_CHEVAUX);
 
   const toItem = (p) => {
-    const jockey = p.driver?.nom || p.entraineur?.nom || "";
+    const jockey = nomPersonne(p?.driver) || nomPersonne(p?.entraineur) || "";
     return {
       numero: p.numPmu,
       cheval: p.nom,
@@ -4051,7 +4114,7 @@ async function genererCourseDuJour(env, date, reunion, course) {
       quarte8 = consensus.quarte8
         .map((c) => {
           const p = participants.find((pp) => pp.numPmu === c.numero);
-          const jockey = p?.driver?.nom || p?.entraineur?.nom || "";
+          const jockey = nomPersonne(p?.driver) || nomPersonne(p?.entraineur) || "";
           return {
             position: c.position, // rang de confiance IA d'origine, conservé à titre indicatif
             numero: c.numero,
