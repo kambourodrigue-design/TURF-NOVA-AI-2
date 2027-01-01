@@ -343,7 +343,8 @@ async function archiverCourse(env, dateParam, numReunion, infoCourse, hippodrome
        ON CONFLICT (date, reunion, course) DO UPDATE SET
          hippodrome = excluded.hippodrome, discipline = excluded.discipline, distance = excluded.distance,
          allocation = excluded.allocation, nb_partants = excluded.nb_partants, heure = excluded.heure,
-         termine = excluded.termine, arrivee_json = excluded.arrivee_json, updated_at = excluded.updated_at`
+         termine = CASE WHEN excluded.termine = 1 THEN 1 WHEN archive_courses.termine = 1 THEN 1 ELSE excluded.termine END,
+         arrivee_json = COALESCE(excluded.arrivee_json, archive_courses.arrivee_json), updated_at = excluded.updated_at`
     ).bind(
       dateParam, dateISO, reunionCode, courseCode, hippodrome || "",
       infoCourse.discipline || infoCourse.specialite || "", infoCourse.distance ?? null,
@@ -363,7 +364,8 @@ async function archiverCourse(env, dateParam, numReunion, infoCourse, hippodrome
          ON CONFLICT (date, reunion, course, num_pmu) DO UPDATE SET
            driver = COALESCE(NULLIF(excluded.driver, ''), archive_partants.driver),
            entraineur = COALESCE(NULLIF(excluded.entraineur, ''), archive_partants.entraineur),
-           cote = excluded.cote, non_partant = excluded.non_partant, place_arrivee = excluded.place_arrivee,
+           cote = COALESCE(excluded.cote, archive_partants.cote), non_partant = excluded.non_partant,
+           place_arrivee = COALESCE(excluded.place_arrivee, archive_partants.place_arrivee),
            musique = excluded.musique, gains_carriere = excluded.gains_carriere,
            historique_json = COALESCE(excluded.historique_json, archive_partants.historique_json),
            updated_at = excluded.updated_at`
@@ -382,7 +384,7 @@ async function archiverCourse(env, dateParam, numReunion, infoCourse, hippodrome
 }
 
 // Archive les courses d'une journée qui ne sont pas encore terminées en base, dans la limite du budget.
-async function archiverJournee(env, dateParam, budget, avantHier) {
+async function archiverJournee(env, dateParam, budget, avantHier, { reverifierRecent = false } = {}) {
   const programme = await fetchJSON(`${PMU_BASE}/programme/${dateParam}`);
   const toutes = [];
   for (const r of programme.programme?.reunions || []) {
@@ -391,9 +393,17 @@ async function archiverJournee(env, dateParam, budget, avantHier) {
     for (const c of r.courses || []) toutes.push({ numReunion, hippodrome, c });
   }
 
+  // Dans la fenêtre récente, une arrivée peut être publiée tardivement ou corrigée
+  // par PMU. On recontrôle donc aussi les lignes déjà marquées terminées, au plus
+  // une fois toutes les 6 heures. Hors fenêtre récente, le comportement historique
+  // reste inchangé.
+  const seuilRecontrole = Date.now() - 6 * 60 * 60 * 1000;
   const faites = await env.DB.prepare(
-    `SELECT reunion, course FROM archive_courses WHERE date = ? AND termine IN (1, 2)`
-  ).bind(dateParam).all();
+    reverifierRecent
+      ? `SELECT reunion, course FROM archive_courses
+         WHERE date = ? AND COALESCE(updated_at, 0) >= ?`
+      : `SELECT reunion, course FROM archive_courses WHERE date = ? AND termine IN (1, 2)`
+  ).bind(...(reverifierRecent ? [dateParam, seuilRecontrole] : [dateParam])).all();
   const dejaOk = new Set((faites.results || []).map((r) => `${r.reunion}${r.course}`));
   const aFaire = toutes.filter(({ numReunion, c }) => !dejaOk.has(`R${numReunion}C${c.numOrdre ?? c.numExterne}`));
 
@@ -405,6 +415,19 @@ async function archiverJournee(env, dateParam, budget, avantHier) {
       await archiverCourse(env, dateParam, numReunion, c, hippodrome, avantHier);
     } catch (e) {
       erreurs++;
+      // En fenêtre récente, mémorise aussi l'échec pour éviter qu'une course PMU
+      // momentanément indisponible monopolise le premier emplacement à chaque cron.
+      // Elle sera retentée après 6 h ; les autres courses de la date peuvent avancer.
+      if (reverifierRecent) {
+        const courseCode = `C${c.numOrdre ?? c.numExterne}`;
+        await env.DB.prepare(
+          `INSERT INTO archive_courses(date,date_iso,reunion,course,hippodrome,discipline,distance,heure,termine,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,0,?)
+           ON CONFLICT(date,reunion,course) DO UPDATE SET updated_at=excluded.updated_at`
+        ).bind(dateParam, dateISODepuisParam(dateParam), `R${numReunion}`, courseCode,
+          hippodrome || "", c.discipline || c.specialite || "", c.distance ?? null,
+          formatHeure(c.heureDepart), Date.now()).run();
+      }
       console.error(`[archive] R${numReunion} ${dateParam} —`, e.message);
     }
     traitees++;
@@ -422,6 +445,16 @@ function ajouterJoursISO(iso, jours) {
 }
 function dateParamDepuisISO(iso) {
   return `${iso.slice(8, 10)}${iso.slice(5, 7)}${iso.slice(0, 4)}`;
+}
+function dateISOParisAujourdhui() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+function dateISODepuisJours(jours) {
+  return ajouterJoursISO(dateISOParisAujourdhui(), -Math.max(0, Number(jours) || 0));
 }
 
 async function archiverHistoriqueCourses(env, { profondeur = ARCHIVE_PROFONDEUR_JOURS, budget = ARCHIVE_MAX_COURSES_PAR_RUN } = {}) {
@@ -442,6 +475,33 @@ async function archiverHistoriqueCourses(env, { profondeur = ARCHIVE_PROFONDEUR_
 
   let reste = Math.max(1, Math.min(25, Number.parseInt(budget, 10) || ARCHIVE_MAX_COURSES_PAR_RUN));
   const bilan = { ok: true, traitees: 0, erreurs: 0, jours: [], curseur_debut: curseur, limite_exclusive: limiteISO, termine: false };
+
+  // Fenêtre glissante de 7 jours, indépendante du curseur historique. Cela
+  // récupère les arrivées PMU publiées tardivement (y compris après un statut 2)
+  // sans laisser un ancien jour bloqué monopoliser le budget.
+  const joursRecents = Array.from({ length: 7 }, (_, n) => ajouterJoursISO(aujourdHuiISO, -n));
+  const budgetRecent = Math.min(7, Math.max(1, Math.floor(reste * 0.7)));
+  let consommeRecent = 0;
+  for (const [index, isoRecent] of joursRecents.entries()) {
+    if (consommeRecent >= budgetRecent || reste <= 0) break;
+    // Une course par date et par passage : rotation vers les dates suivantes,
+    // pour éviter qu'une réunion chargée aujourd'hui affame les jours précédents.
+    const lot = 1;
+    try {
+      const r = await archiverJournee(env, dateParamDepuisISO(isoRecent), lot, limiteISO, { reverifierRecent: true });
+      bilan.jours.push({ date: isoRecent, recent: true, ...r });
+      bilan.traitees += r.traitees;
+      bilan.erreurs += r.erreurs;
+      consommeRecent += r.traitees;
+      reste -= r.traitees;
+    } catch (e) {
+      bilan.erreurs++;
+      consommeRecent++;
+      reste--;
+      bilan.jours.push({ date: isoRecent, recent: true, erreur: e.message });
+      console.error(`[archive] récent ${isoRecent} —`, e.message);
+    }
+  }
 
   while (curseur < limiteISO && reste > 0) {
     const dateParam = dateParamDepuisISO(curseur);
@@ -488,7 +548,7 @@ const ARCHIVE_KV_RATTRAPAGE = "archive:rattrapage-v1";
 async function rattraperHistorique(env, { jours = 60, budget = 6 } = {}) {
   if (!env.DB || !env.CACHE_KV) return { ok: false, erreur: "Base D1 ou KV indisponible" };
   await assurerTablesArchive(env);
-  const depuis = new Date(Date.now() - jours * 86400000).toISOString().slice(0, 10);
+  const depuis = dateISODepuisJours(jours);
   let [dateISO, reunion, course] = (await env.CACHE_KV.get(ARCHIVE_KV_RATTRAPAGE) || "9999-99-99|~|~").split("|");
   const { results = [] } = await env.DB.prepare(
     `SELECT date, date_iso, reunion, course FROM archive_courses
@@ -676,7 +736,7 @@ function lireListe(json) {
 async function calculerPerformanceIA(env, jours = 60) {
   await assurerTablesArchive(env);
   await assurerTablePredictionsIA(env);
-  const depuis = new Date(Date.now() - jours * 86400000).toISOString().slice(0, 10);
+  const depuis = dateISODepuisJours(jours);
 
   // 1) Classements de chaque IA + 2) consensus historique, face à l'arrivée archivée.
   const [parIA, consensus, courses, favoris] = await Promise.all([
@@ -1344,7 +1404,7 @@ function reconstruirePerfsArchive(historiqueJson, dateLimiteISO) {
 async function statsBacktestMoteur(env, jours) {
   await assurerTablesArchive(env);
   await assurerTableBacktestMoteur(env);
-  const depuis = new Date(Date.now() - jours * 86400000).toISOString().slice(0, 10);
+  const depuis = dateISODepuisJours(jours);
   const [totaux, perf] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS total FROM archive_courses WHERE termine=1 AND date_iso>=?`).bind(depuis).first(),
     env.DB.prepare(`SELECT
@@ -1367,7 +1427,7 @@ async function statsBacktestMoteur(env, jours) {
   const total = Number(totaux?.total) || 0;
   const traitees = Number(perf?.traitees) || 0;
   return {
-    version: MOTEUR_VERSION, periode: { jours, depuis }, total_courses_archivees: total, courses_backtestees: traitees,
+    version: MOTEUR_VERSION, periode: { jours, depuis, au: dateISOParisAujourdhui() }, total_courses_archivees: total, courses_backtestees: traitees,
     courses_evaluees: Number(perf?.courses_evaluees) || 0,
     erreurs_en_attente: Number(perf?.erreurs_en_attente) || 0,
     erreurs_abandonnees: Number(perf?.erreurs_abandonnees) || 0,
@@ -1393,7 +1453,7 @@ async function statsBacktestMoteur(env, jours) {
 async function executerLotBacktestMoteur(env, jours = 30, budget = 10) {
   await assurerTablesArchive(env);
   await assurerTableBacktestMoteur(env);
-  const depuis = new Date(Date.now() - jours * 86400000).toISOString().slice(0, 10);
+  const depuis = dateISODepuisJours(jours);
   const courses = await env.DB.prepare(
     `SELECT ac.date, ac.date_iso, ac.reunion, ac.course, ac.hippodrome, ac.discipline, ac.distance, ac.arrivee_json
      FROM archive_courses ac
@@ -1507,12 +1567,44 @@ function scoreJeuPoids(courses, poids, cles) {
   }
   return (corrects / courses.length) * 0.85 + (premier / courses.length) * 0.15;
 }
+// Modèle de ranking supervisé pairwise (régression logistique). Chaque cheval
+// classé dans les 4 premiers est comparé aux chevaux hors Top 4 de la même course.
+// L'apprentissage ne voit que le bloc chronologique TRAIN ; validation et test
+// restent strictement séparés. Les coefficients restent positifs pour préserver
+// la sémantique des composantes du moteur existant.
+function entrainerPoidsPairwiseLogistique(courses, poidsInitiaux, cles) {
+  let theta = cles.map((k) => Math.max(0.02, Number(poidsInitiaux[k]) / 100));
+  const paires = [];
+  for (const course of courses) {
+    const positifs = course.chevaux.filter((h) => course.arriveeTop4.has(h.numero));
+    const negatifs = course.chevaux.filter((h) => !course.arriveeTop4.has(h.numero));
+    for (const bon of positifs) for (const mauvais of negatifs) {
+      paires.push(cles.map((k) => (Number(bon.composants[k] ?? 50) - Number(mauvais.composants[k] ?? 50)) / 100));
+    }
+  }
+  if (paires.length < 100) return normaliserPoids(poidsInitiaux, cles);
+  const origine = theta.slice();
+  for (let epoch = 0; epoch < 100; epoch++) {
+    const gradient = Array(cles.length).fill(0);
+    for (const diff of paires) {
+      const marge = diff.reduce((sum, x, i) => sum + x * theta[i], 0);
+      const facteur = 1 / (1 + Math.exp(Math.max(-30, Math.min(30, marge))));
+      for (let i = 0; i < cles.length; i++) gradient[i] += diff[i] * facteur;
+    }
+    const lr = 0.08 / Math.sqrt(1 + epoch * 0.08);
+    for (let i = 0; i < cles.length; i++) {
+      const g = gradient[i] / paires.length - 0.025 * (theta[i] - origine[i]);
+      theta[i] = Math.max(0.02, Math.min(2, theta[i] + lr * g));
+    }
+  }
+  return normaliserPoids(Object.fromEntries(cles.map((k, i) => [k, theta[i]])), cles);
+}
 async function calibrerPoidsMoteur(env, jours = 365) {
   await assurerTablePoidsAppris(env);
   await assurerTableMoteur(env);
   await assurerTablesArchive(env);
   await assurerTableBacktestMoteur(env);
-  const depuis = new Date(Date.now() - jours*86400000).toISOString().slice(0,10);
+  const depuis = dateISODepuisJours(jours);
   const rows = await env.DB.prepare(`SELECT bm.date, ac.date_iso, bm.reunion, bm.course,
       ac.discipline, bm.classement_composants_json AS classement_json, ac.arrivee_json
     FROM backtest_moteur bm JOIN archive_courses ac
@@ -1542,7 +1634,8 @@ async function calibrerPoidsMoteur(env, jours = 365) {
     }
     const bornes = { debut: courses[0].date, fin: courses[courses.length - 1].date };
     const dejaCalibre = await env.DB.prepare(`SELECT nb_courses,date_debut,date_fin,methode_version FROM moteur_poids_appris WHERE famille=?`).bind(famille).first();
-    if (dejaCalibre && dejaCalibre.methode_version === MOTEUR_VERSION &&
+    const versionApprentissage = `${MOTEUR_VERSION}:pairwise-logistic-v1`;
+    if (dejaCalibre && dejaCalibre.methode_version === versionApprentissage &&
         Number(dejaCalibre.nb_courses) === courses.length && dejaCalibre.date_debut === bornes.debut && dejaCalibre.date_fin === bornes.fin) {
       resultats[famille] = {statut:'deja_calibre_sur_ce_meme_echantillon', courses:courses.length, date_debut:bornes.debut, date_fin:bornes.fin};
       continue;
@@ -1558,15 +1651,17 @@ async function calibrerPoidsMoteur(env, jours = 365) {
     }
     const base = normaliserPoids(await chargerPoidsAppris(env, famille), cles);
     const scoreBaseTrain = scoreJeuPoids(train,base,cles);
-    let meilleur = base, meilleurTrain = scoreBaseTrain;
-    // Recherche déterministe : 240 profils proches et éloignés des poids initiaux.
-    let seed = 20261121 + famille.length*7919;
+    let meilleur = entrainerPoidsPairwiseLogistique(train, base, cles);
+    let meilleurTrain = scoreJeuPoids(train, meilleur, cles);
+    // Exploration locale déterministe autour du modèle appris pour limiter la
+    // sensibilité à une seule solution. Le jeu validation choisit, le test final autorise.
+    let seed = 20270101 + famille.length*7919;
     const alea = () => { seed = (Math.imul(seed,1664525) + 1013904223) >>> 0; return seed/4294967296; };
-    for (let i=0;i<240;i++) {
+    for (let i=0;i<160;i++) {
       const brut = {};
       for (const k of cles) {
-        const facteur = i < 120 ? (0.65 + alea()*0.70) : (0.25 + alea()*1.50);
-        brut[k] = base[k]*facteur;
+        const facteur = 0.70 + alea()*0.60;
+        brut[k] = meilleur[k]*facteur;
       }
       const candidat = normaliserPoids(brut,cles);
       const score = scoreJeuPoids(train,candidat,cles);
@@ -1585,14 +1680,14 @@ async function calibrerPoidsMoteur(env, jours = 365) {
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(famille) DO UPDATE SET poids_json=excluded.poids_json,
         nb_courses=excluded.nb_courses,score_validation=excluded.score_validation,score_reference=excluded.score_reference,
         date_debut=excluded.date_debut,date_fin=excluded.date_fin,updated_at=excluded.updated_at,methode_version=excluded.methode_version`)
-        .bind(famille,JSON.stringify(meilleur),courses.length,Number(candidatTest.toFixed(6)),Number(refTest.toFixed(6)),courses[0].date,courses[courses.length-1].date,Date.now(),MOTEUR_VERSION).run();
+        .bind(famille,JSON.stringify(meilleur),courses.length,Number(candidatTest.toFixed(6)),Number(refTest.toFixed(6)),courses[0].date,courses[courses.length-1].date,Date.now(),versionApprentissage).run();
     }
     resultats[famille] = {statut:valide?'poids_appris_actives':'conserver_poids_actuels',courses:courses.length,
       apprentissage:train.length,validation:validation.length,test_final:testFinal.length,
       gain_validation_points:Number((gainValidation*100).toFixed(2)),
       score_reference_pct:Number((refTest*100).toFixed(2)),
       score_candidat_pct:Number((candidatTest*100).toFixed(2)),gain_points:Number((gain*100).toFixed(2)),
-      poids:valide?meilleur:base};
+      methode:'pairwise-logistic-v1', poids:valide?meilleur:base};
   }
   return {periode_jours:jours,depuis,nb_predictions_exploitables:[...groupes.values()].reduce((n,g)=>n+g.length,0),resultats};
 }
